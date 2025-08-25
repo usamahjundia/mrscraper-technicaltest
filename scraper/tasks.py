@@ -1,31 +1,61 @@
-from enum import Enum
+import datetime
 import json
-from typing import Optional, Type, TypeVar
+from enum import Enum
+from typing import Any, Optional, Type, TypeVar
 
 import dspy
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError, field_validator
 from pydantic.networks import HttpUrl
+from scraper.envs import API_KEY, BASE_URL, MODEL_NAME, EXPENSIVE_MODEL_NAME
 
-lm = dspy.LM("openai/qwen3-4b", api_key="asdasds", api_base="http://127.0.0.1:8080", max_tokens=8192)
+
+lm = dspy.LM(MODEL_NAME, api_key=API_KEY, api_base=BASE_URL, max_tokens=32768)
 dspy.configure(lm=lm)
 
-
-class TypeEnum(str, Enum):
-    STRING = "string"
-    INT = "int"
-    FLOAT = "float"
-    DATETIME = "datetime"
+expensive_lm = dspy.LM(
+    EXPENSIVE_MODEL_NAME, api_key=API_KEY, api_base=BASE_URL, max_tokens=32768
+)
 
 
-class SchemaColumn(BaseModel):
-    """defining the key and datatype of a single column in a schema"""
+TYPE_MAP = {
+    "string": str,
+    "int": int,
+    "float": float,
+    "bool": bool,
+    "datetime": datetime.datetime,
+}
+
+
+class SchemaProperty(BaseModel):
+    """defining a single property in a schema"""
+
     key: str
-    datatype: TypeEnum = Field("the data type of the column")
-    is_list: bool = Field()
+    datatype: str = Field(
+        f"the data type of the property, one of: [{','.join([k for k in TYPE_MAP.keys()])}]"
+    )
+    is_list: bool = Field(
+        "whether the property contains multiple values in a single object"
+    )
+
+    @field_validator("datatype", mode="before")
+    @classmethod
+    def convert_string_to_type(cls, v: str) -> str:
+        if v in TYPE_MAP:
+            return v
+        raise ValidationError(
+            f"Unexpected input: {v} should be any in [{','.join([k for k in TYPE_MAP.keys()])}]"
+        )
+
 
 class SchemaDescription(BaseModel):
-    """description of individual rows in a schema for a single data point"""
-    schema_columns: list[SchemaColumn]
+    """\
+    a list of properties containing their keys,
+    types and other information to describe each property
+    in a schema
+    """
+
+    properties: list[SchemaProperty]
+
 
 class ParseUserQuery(dspy.Signature):
     """\
@@ -40,157 +70,96 @@ class ParseUserQuery(dspy.Signature):
     intent: str = dspy.OutputField(
         desc="natural language description of intent with context"
     )
-    data_schema: list[SchemaColumn] = dspy.OutputField(
-        desc="list of column descriptions for the schema"
-    )
-
-class Element(BaseModel):
-    reasoning: str = Field("reasoning behind the element's relevance to the intent or schema")
-    description: str = Field(
-        description="short description of what the element contains / does"
-    )
-    css_selector: str = Field(
-        description="CSS selector from the body of the html to the specified element"
-    )
-
-class RelevantSchemaElement(Element):
-    """a higher level container element that visibly contains all the required data in the schema"""
-
-
-class PaginationInfo(BaseModel):
-    """pagination buttons like numbered list or next page buttons"""
-    pagination_elements: list[Element]
-
-
-class ElementAndPaginationInfo(BaseModel):
-    proposed_schema: SchemaDescription = Field(
-        description="proposed schema satisfying the intent based on the data found"
-    )
-    pagination_info: PaginationInfo = Field(description="pagination element directly related to viewing more schema-relevant elements")
-    elements_containing_data: list[RelevantSchemaElement] = Field(
-        description="one or more high level container that contains all of the other components with the data"
+    data_schema: SchemaDescription = dspy.OutputField(
+        desc="a JSON schema description for a single object"
     )
 
 
-class FindElementAndPagination(dspy.Signature):
+class ChildDataElement(BaseModel):
+    description: str
+    relative_css_selector: str = Field(
+        description=(
+            "valid relative css selector to the value-containing element, carefully traversed step by step from the parent element"
+            " child selector should target the element with the lowest possible hierarchy directly containing the value."
+        )
+    )
+    attr_key: str | None = Field(
+        default=None,
+        description="attribute name if the value is contained in an attribute and not the text field, otherwise leave it empty",
+    )
+    schema_key: str = Field(
+        description="key in the schema which maps to the value contained in this element"
+    )
+
+
+class DataContainingElement(BaseModel):
     """\
-    based on the schema and intent, find a high level element that contains ALL of the requested data.
-    prioritize finding a higher level containers that encompassess all other elements containing the individual data.
+    a parent container element containing all the data elements relevant to the schema and intent.
+    Find the parent element first, then determine the child elements.
+    """
+
+    description: str
+    css_selector: str = Field(description="css selector to the parent element.")
+    child_data_elements: list[ChildDataElement] = Field(
+        description="child elements mapped to each column of the schema, located within parent element"
+    )
+
+
+class Pagination(BaseModel):
+    """\
+    pagination element for data access, used to reveal more data.
+    Usual cases of pagination:
+     - a numbered buttons in a row, sandwiched between 2 previous page and next page button
+     - "load more.." buttons or similar
+    """
+
+    description: str
+    css_selector: str = Field(
+        description="css selector to the pagination element relative from the parent"
+    )
+
+
+class FindChildDataWithClues(dspy.Signature):
+    """
+    find the elements containing data relevant to each keys in the schema,
+    based on hints from previous failures.
+    """
+
+    hint: str = dspy.InputField()
+    html: str = dspy.InputField()
+    json_schema: str = dspy.InputField()
+    parent_element_selector: str = dspy.InputField()
+    reasoning: str = dspy.OutputField(
+        desc="For each schema related subelements, trace the html tree carefully from the parent node to the element containing the value."
+    )
+    children_elements: list[ChildDataElement] = dspy.OutputField(
+        description="child elements mapped to each column of the schema"
+    )
+
+
+class FindDataElementAndPagination(dspy.Signature):
+    """
+    Attempt to find the data-containing element in an html text chunk, based on its relevance to the intent.
+    Avoid using positional numberings, the css selectors must be general.
+    The element should contain all of the data in the schema for one data point.
+    Additionally, find relevant pagination elements.
     """
 
     intent: str = dspy.InputField()
-    data_schema: str = dspy.InputField(
-        desc="JSON schema of the data"
-    )
-    html_chunk: str = dspy.InputField()
-    element_and_pagination: ElementAndPaginationInfo = dspy.OutputField()
-
-class ConsolidateElementAndPagination(dspy.Signature):
-    """\
-    consolidate together gathered paginations and data elements
-    based on the original intent.
-    Output paginations that are actually relevant and 
-    data elements that are general and contains all the required data.
-    Based on the findings, also determine a final schema to update the current schema.
-    """
-    intent: str = dspy.InputField(desc="user intention about what kind of data they are looking for")
-    current_schema: str = dspy.InputField(
-        desc="JSON schema of the data"
-    )
-    all_schema_proposals: list[SchemaDescription] = dspy.InputField()
-    all_pagination_elements: list[PaginationInfo] = dspy.InputField()
-    all_data_elements: list[RelevantSchemaElement] = dspy.InputField()
-    consolidated_element: RelevantSchemaElement = dspy.OutputField(
-        desc="a final element, high level enough to encompass the information for a row of the schema"
-    )
-    consolidated_pagination: list[PaginationInfo] = dspy.OutputField(
-        desc="a set of pagination elements that allows getting more data"
-    )
-    consolidated_schema: SchemaDescription = dspy.OutputField(
-        desc="a finalized schema, improving upon the current schema based on additional found data directly relevant to intent"
-    )
-
-class WebsiteObservation(BaseModel):
-    """observation of elements relevant to the task"""
-    pagination_elements: list[PaginationInfo] = Field(description="pagination elements that may be related to getting more results to scrape")
-    data_elements: RelevantSchemaElement = Field(description="A detail of an element in the page that contains the relevant data to scrape. May contain more than one data points.")
-    observed_schema: SchemaDescription = Field(description="final data schema updated after observing the html structure")
-
-
-
-class ParseJSONDataFromHTML(dspy.Signature):
-    """\
-    parse json objects from the html, based on a json schema.
-    There may be multiple data contained, output them as separate json objects.
-    """
     json_schema: str = dspy.InputField()
-    html_text: str = dspy.InputField()
-    hint: str = dspy.InputField(desc="Hint from previous failures. Use as guide to generate a better output")
-    json_objects: list[str] = dspy.OutputField(desc="list of extracted data points, formatted as json objects")
-
-T = TypeVar('T', bound=BaseModel)
-
-class ParseAndRefineDynamicModel(dspy.Module):
-    def __init__(self, retries: int = 3):
-        self._module = dspy.ChainOfThought(ParseJSONDataFromHTML)
-        self._retries = retries
-    def forward(self, html_text: str, schema: Type[T]):
-        parsed_objects = self._module(json_schema=schema.model_json_schema(), html_text=html_text, hint="No hints. This is the first run.").json_objects
-        hint = ""
-        retry=False
-        for i in range(self._retries):
-            try:
-                if retry:
-                    parsed_objects = self._module(json_schema=schema.model_json_schema(), html_text=html_text, hint=hint).json_objects
-                parsed_objects = [schema.model_validate(json.loads(o)) for o in parsed_objects]
-                return dspy.Prediction(json_objects=parsed_objects, success=True)
-            except Exception as ex:
-                print("reformat failed, last output:", parsed_objects)
-                hint = str(ex)
-                retry=True
-        return dspy.Prediction(json_objects=parsed_objects, success=False)
-                
-        
-
-# # hacky way of making a module whose signature has a dynamically determined output
-# # god bless dspy.Refine!
-# class ValidatedDynamicSignatureModule(dspy.Module):
-#     def __init__(self, schema: Type[T]):
-#         self._schema = schema
-#         # self._module = dspy.Refine(dspy.Predict(ParseDynamicModelFromHTML), N=3, reward_fn=create_validation_reward_fn(self._schema), threshold=1.0, fail_count=1)
-#         self._module = dspy.Predict(ParseDynamicModelFromHTML)
-#     def forward(self, html_text: str) -> list[str]:
-#         json_schema = self._schema.model_json_schema()
-#         result = self._module(
-#             html=html_text,
-#             json_schema=json_schema
-#         ).json_objects
-#         return result
-        
-
-
-# class NameAndDescription(BaseModel):
-#     """name and description of a data or information"""
-#     name: str
-#     description: str
-
-# class Action(BaseModel):
-#     """class that describes a single action with its input output details"""
-#     action: str = Field(description="the name of the action")
-#     description: str = Field(description="high level description of what the action does")
-#     inputs: list[NameAndDescription]
-#     outputs: list[NameAndDescription]
-
-
-# # class ActionPlan()
-    
-
-# class PlanScrapingOperation(dspy.Signature):
-#     """\
-#     Plan a sequence of actions, based on intent, observation, and a defined action space with the goal of
-#     retrieving data from a website. 
-#     """
-#     intent: str = dspy.InputField(desc="description of user's data extraction intent")
-#     observation: WebsiteObservation = dspy.InputField()
-#     action_space: list[Action] = dspy.InputField()
-#     plan: list[ActionPlan] = dspy.OutputField(desc="Sequence of plans to do, based on the observation, to a")
+    hint: str | None = dspy.InputField(
+        default=None,
+        desc="Optional hint from previous execution to guide you to generate a better result.",
+    )
+    html: str = dspy.InputField()
+    reasoning: str = dspy.OutputField(
+        desc=(
+            "Identify the parent element, then each individual child, then map out the relative selector path between them for each child. "
+            "Do the same with the pagination, reason to find it if intent requests pagination handling"
+        )
+    )
+    schema_proposal: SchemaDescription | None = dspy.OutputField(
+        desc="propose a new schema if `json` schema is empty, use this schema to find the data element."
+    )
+    data_element: DataContainingElement | None = dspy.OutputField()
+    pagination: list[Pagination] = dspy.OutputField(default_factory=list)

@@ -6,11 +6,14 @@ readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
     "beautifulsoup4>=4.13.4",
-    "dspy[mcp]>=3.0.1",
+    "betterhtmlchunking>=0.9.3",
+    "dspy>=3.0.2",
+    "html-chunking>=0.0.4",
     "langgraph>=0.6.6",
     "lxml>=6.0.0",
     "markdownify>=1.2.0",
     "mcp>=1.13.0",
+    "opencv-python>=4.12.0.88",
     "selectolax>=0.3.33",
     "tqdm>=4.67.1",
     "zendriver>=0.13.1",
